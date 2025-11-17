@@ -89,7 +89,7 @@ fn UploadBuffer(comptime T: type) type {
         usage: c.SDL_GPUBufferUsageFlags,
         transfer: *c.SDL_GPUTransferBuffer,
         buffer: *c.SDL_GPUBuffer,
-        mapped: [*]T,
+        mapped: ?[*]T = null,
         cap: u32,
         len: u32 = 0,
 
@@ -98,16 +98,22 @@ fn UploadBuffer(comptime T: type) type {
         pub fn init(device: *c.SDL_GPUDevice, capacity: u32, usage: c.SDL_GPUBufferUsageFlags) !@This() {
             const buffer_size = capacity * element_size;
 
+            const transfer_buffer_props = c.SDL_CreateProperties();
+            try toErr(c.SDL_SetStringProperty(transfer_buffer_props, c.SDL_PROP_GPU_TRANSFERBUFFER_CREATE_NAME_STRING, @typeName(@This()) ++ ".transfer"), "set transfer buffer name property");
+
             // Create vertex transfer buffer
             const transfer = c.SDL_CreateGPUTransferBuffer(
                 device,
                 &c.SDL_GPUTransferBufferCreateInfo{
                     .usage = c.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
                     .size = buffer_size,
-                    .props = 0,
+                    .props = transfer_buffer_props,
                 },
             ) orelse return error.BufferCreationFailed;
             errdefer c.SDL_ReleaseGPUTransferBuffer(device, transfer);
+
+            const buffer_props = c.SDL_CreateProperties();
+            try toErr(c.SDL_SetStringProperty(buffer_props, c.SDL_PROP_GPU_BUFFER_CREATE_NAME_STRING, @typeName(@This()) ++ ".buffer"), "set buffer name property");
 
             // Create vertex GPU buffer
             const buffer = c.SDL_CreateGPUBuffer(
@@ -115,7 +121,7 @@ fn UploadBuffer(comptime T: type) type {
                 &c.SDL_GPUBufferCreateInfo{
                     .usage = usage,
                     .size = buffer_size,
-                    .props = 0,
+                    .props = buffer_props,
                 },
             ) orelse return error.BufferCreationFailed;
             errdefer c.SDL_ReleaseGPUBuffer(device, buffer);
@@ -125,25 +131,22 @@ fn UploadBuffer(comptime T: type) type {
                 .buffer = buffer,
                 .usage = usage,
                 .transfer = transfer,
-                .mapped = @ptrCast(@alignCast(c.SDL_MapGPUTransferBuffer(device, transfer, false))),
+                .mapped = null,
                 .cap = capacity,
             };
         }
 
         pub fn reset(self: *@This()) void {
+            self.mapped = @ptrCast(@alignCast(c.SDL_MapGPUTransferBuffer(self.device, self.transfer, false)));
             self.len = 0;
         }
 
-        pub fn ensureCapacityPushCount(self: *@This(), push_count: usize) !void {
+        pub fn ensureUnusedCapacity(self: *@This(), push_count: usize) !void {
             if (self.len + push_count >= self.cap) {
                 var new_size = self.cap;
 
                 while (new_size < self.len + push_count) {
-                    if (new_size > 10000) {
-                        new_size *= 2;
-                    } else {
-                        new_size += 2000;
-                    }
+                    new_size *= 2;
                 }
 
                 try self.resize(new_size);
@@ -151,25 +154,30 @@ fn UploadBuffer(comptime T: type) type {
         }
 
         pub fn pushAssumeCap(self: *@This(), new: T) void {
+            std.debug.assert(self.len + 1 < self.cap);
             // TODO: do more measurements on wildly the element counts resize in dvui.
-            self.mapped[self.len] = new;
+            self.mapped.?[self.len] = new;
             self.len += 1;
         }
 
         pub fn addUploads(self: *@This(), copy_pass: *c.SDL_GPUCopyPass) void {
-            c.SDL_UploadToGPUBuffer(
-                copy_pass,
-                &c.SDL_GPUTransferBufferLocation{
-                    .transfer_buffer = self.transfer,
-                    .offset = 0,
-                },
-                &c.SDL_GPUBufferRegion{
-                    .buffer = self.buffer,
-                    .offset = 0,
-                    .size = @intCast(self.len * element_size),
-                },
-                false,
-            );
+            c.SDL_UnmapGPUTransferBuffer(self.device, self.transfer);
+            self.mapped = null;
+            if (self.len > 0) {
+                c.SDL_UploadToGPUBuffer(
+                    copy_pass,
+                    &c.SDL_GPUTransferBufferLocation{
+                        .transfer_buffer = self.transfer,
+                        .offset = 0,
+                    },
+                    &c.SDL_GPUBufferRegion{
+                        .buffer = self.buffer,
+                        .offset = 0,
+                        .size = @intCast(self.len * element_size),
+                    },
+                    true,
+                );
+            }
         }
 
         pub fn deinit(self: *@This()) void {
@@ -179,9 +187,14 @@ fn UploadBuffer(comptime T: type) type {
         }
 
         pub fn resize(self: *@This(), new_cap: u32) !void {
+            log.debug("{s}:{} {*}.{s}({})", .{ @src().file, @src().line, self, @src().fn_name, new_cap });
             const new_size = new_cap * element_size;
 
             c.SDL_UnmapGPUTransferBuffer(self.device, self.transfer);
+            self.mapped = null;
+
+            const transfer_props = c.SDL_CreateProperties();
+            toErr(c.SDL_SetStringProperty(transfer_props, c.SDL_PROP_GPU_TRANSFERBUFFER_CREATE_NAME_STRING, @typeName(@This()) ++ ".transfer"), "set transfer buffer name property") catch unreachable;
 
             const device = self.device;
             const transfer = c.SDL_CreateGPUTransferBuffer(
@@ -189,10 +202,13 @@ fn UploadBuffer(comptime T: type) type {
                 &c.SDL_GPUTransferBufferCreateInfo{
                     .usage = c.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
                     .size = new_size,
-                    .props = 0,
+                    .props = transfer_props,
                 },
             ) orelse return error.BufferCreationFailed;
             errdefer c.SDL_ReleaseGPUTransferBuffer(device, transfer);
+
+            const buffer_props = c.SDL_CreateProperties();
+            try toErr(c.SDL_SetStringProperty(buffer_props, c.SDL_PROP_GPU_BUFFER_CREATE_NAME_STRING, @typeName(@This()) ++ ".buffer"), "set buffer name property");
 
             // Create vertex GPU buffer
             const buffer = c.SDL_CreateGPUBuffer(
@@ -200,7 +216,7 @@ fn UploadBuffer(comptime T: type) type {
                 &c.SDL_GPUBufferCreateInfo{
                     .usage = self.usage,
                     .size = new_size,
-                    .props = 0,
+                    .props = buffer_props,
                 },
             ) orelse return error.BufferCreationFailed;
             errdefer c.SDL_ReleaseGPUBuffer(device, buffer);
@@ -227,7 +243,7 @@ fn UploadBuffer(comptime T: type) type {
                     .buffer = buffer,
                     .offset = 0,
                 },
-                self.cap * element_size,
+                self.len * element_size,
                 false,
             );
 
@@ -291,12 +307,11 @@ const FrameUploads = struct {
     }
 
     fn push(self: *FrameUploads, back: *SDLBackend, backendTexture: ?*BackendTexture, vtx: []const dvui.Vertex, idx: []const u16, maybe_clipr: ?c.SDL_Rect) !void {
+        try self.vertex.ensureUnusedCapacity(vtx.len);
+        try self.index.ensureUnusedCapacity(idx.len);
         try self.draws.ensureUnusedCapacity(self.allocator, 1);
 
         const vertex_start: u16 = @intCast(self.vertex.len);
-
-        try self.vertex.ensureCapacityPushCount(vtx.len);
-        try self.index.ensureCapacityPushCount(idx.len);
 
         const size = back.pixelSize();
         for (vtx) |v| {
@@ -334,6 +349,10 @@ const Vertex = extern struct {
     texcoord: Vector2f,
 
     pub fn fromDvui(v: dvui.Vertex, s: anytype) @This() {
+        std.debug.assert(v.uv[0] >= 0.0);
+        std.debug.assert(v.uv[0] <= 1.0);
+        std.debug.assert(v.uv[1] >= 0.0);
+        std.debug.assert(v.uv[1] <= 1.0);
         return @This(){
             .position = .{
                 .x = v.pos.x / s.w * 2 - 1.0,
@@ -413,10 +432,13 @@ pub const TexTransferBuf = struct {
     fba: std.heap.FixedBufferAllocator,
 
     pub fn init(device: *c.SDL_GPUDevice) @This() {
+        const transfer_props = c.SDL_CreateProperties();
+        toErr(c.SDL_SetStringProperty(transfer_props, c.SDL_PROP_GPU_TRANSFERBUFFER_CREATE_NAME_STRING, @typeName(@This()) ++ ".transfer"), "set transfer buffer name property") catch unreachable;
+
         const buf = c.SDL_CreateGPUTransferBuffer(device, &c.SDL_GPUTransferBufferCreateInfo{
             .size = max_texture_size,
             .usage = c.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
-            .props = 0,
+            .props = transfer_props,
         });
 
         const p: [*]u8 = @ptrCast(@alignCast(c.SDL_MapGPUTransferBuffer(device, buf, false)));
@@ -460,7 +482,6 @@ pub const InitOptions = struct {
 };
 
 pub fn initWindow(options: InitOptions) !SDLBackend {
-    if (!sdl3) _ = c.SDL_SetHint(c.SDL_HINT_RENDER_SCALE_QUALITY, "linear");
     // needed according to https://discourse.libsdl.org/t/possible-to-run-sdl2-headless/25665/2
     // but getting error "offscreen not available"
     // if (options.hidden) _ = c.SDL_SetHint(c.SDL_HINT_VIDEODRIVER, "offscreen");
@@ -468,13 +489,9 @@ pub fn initWindow(options: InitOptions) !SDLBackend {
     // use the string version instead of the #define so we compile with SDL < 2.24
 
     _ = c.SDL_SetHint("SDL_HINT_WINDOWS_DPI_SCALING", "1");
-    if (sdl3) _ = c.SDL_SetHint(c.SDL_HINT_MAC_SCROLL_MOMENTUM, "1");
+    _ = c.SDL_SetHint(c.SDL_HINT_MAC_SCROLL_MOMENTUM, "1");
 
     try toErr(c.SDL_Init(c.SDL_INIT_VIDEO | c.SDL_INIT_EVENTS), "SDL_Init in initWindow");
-
-    if (!sdl3 and builtin.os.tag == .macos) {
-        MACOS_enable_scroll_momentum();
-    }
 
     var hidden = options.hidden;
     var show_window_in_begin = false;
@@ -486,30 +503,15 @@ pub fn initWindow(options: InitOptions) !SDLBackend {
 
     const hidden_flag = if (hidden) c.SDL_WINDOW_HIDDEN else 0;
     const fullscreen_flag = if (options.fullscreen) c.SDL_WINDOW_FULLSCREEN else 0;
-    const window: *c.SDL_Window = if (sdl3)
+    const window: *c.SDL_Window =
         c.SDL_CreateWindow(
             options.title,
             @as(c_int, @intFromFloat(options.size.w)),
             @as(c_int, @intFromFloat(options.size.h)),
             @intCast(c.SDL_WINDOW_HIGH_PIXEL_DENSITY | c.SDL_WINDOW_RESIZABLE | hidden_flag | fullscreen_flag),
-        ) orelse return logErr("SDL_CreateWindow in initWindow")
-    else
-        c.SDL_CreateWindow(
-            options.title,
-            c.SDL_WINDOWPOS_UNDEFINED,
-            c.SDL_WINDOWPOS_UNDEFINED,
-            @as(c_int, @intFromFloat(options.size.w)),
-            @as(c_int, @intFromFloat(options.size.h)),
-            @intCast(c.SDL_WINDOW_ALLOW_HIGHDPI | c.SDL_WINDOW_RESIZABLE | hidden_flag),
         ) orelse return logErr("SDL_CreateWindow in initWindow");
 
     errdefer c.SDL_DestroyWindow(window);
-
-    // do premultiplied alpha blending:
-    // * rendering to a texture and then rendering the texture works the same
-    // * any filtering happening across pixels won't bleed in transparent rgb values
-    // const pma_blend = c.SDL_ComposeCustomBlendMode(c.SDL_BLENDFACTOR_ONE, c.SDL_BLENDFACTOR_ONE_MINUS_SRC_ALPHA, c.SDL_BLENDOPERATION_ADD, c.SDL_BLENDFACTOR_ONE, c.SDL_BLENDFACTOR_ONE_MINUS_SRC_ALPHA, c.SDL_BLENDOPERATION_ADD);
-    // try toErr(c.SDL_SetRenderDrawBlendMode(renderer, pma_blend), "SDL_SetRenderDrawBlendMode in initWindow");
 
     const device = c.SDL_CreateGPUDevice(c.SDL_GPU_SHADERFORMAT_SPIRV | c.SDL_GPU_SHADERFORMAT_DXIL | c.SDL_GPU_SHADERFORMAT_MSL, true, null) orelse {
         std.debug.print("Failed to create device: {s}\n", .{c.SDL_GetError()});
@@ -529,120 +531,9 @@ pub fn initWindow(options: InitOptions) !SDLBackend {
 
     // TODO: May want to factor this out into shared code with the sdl3 backend
 
-    if (sdl3) {
-        back.initial_scale = c.SDL_GetDisplayContentScale(c.SDL_GetDisplayForWindow(window));
-        if (back.initial_scale == 0) return logErr("SDL_GetDisplayContentScale in initWindow");
-        log.info("SDL3 backend scale {d}", .{back.initial_scale});
-    } else {
-        const winSize = back.windowSize();
-        const pxSize = back.pixelSize();
-        const nat_scale = pxSize.w / winSize.w;
-        if (nat_scale == 1.0) {
-            var guess_from_dpi = true;
-
-            // first try to inspect environment variables
-            {
-                const qt_auto_str: ?[]u8 = std.process.getEnvVarOwned(options.allocator, "QT_AUTO_SCREEN_SCALE_FACTOR") catch |err| switch (err) {
-                    error.EnvironmentVariableNotFound => null,
-                    else => return err,
-                };
-                defer if (qt_auto_str) |str| options.allocator.free(str);
-                if (qt_auto_str != null and std.mem.eql(u8, qt_auto_str.?, "0")) {
-                    log.info("QT_AUTO_SCREEN_SCALE_FACTOR is 0, disabling content scale guessing", .{});
-                    guess_from_dpi = false;
-                }
-                const qt_str: ?[]u8 = std.process.getEnvVarOwned(options.allocator, "QT_SCALE_FACTOR") catch |err| switch (err) {
-                    error.EnvironmentVariableNotFound => null,
-                    else => return err,
-                };
-                defer if (qt_str) |str| options.allocator.free(str);
-                const gdk_str: ?[]u8 = std.process.getEnvVarOwned(options.allocator, "GDK_SCALE") catch |err| switch (err) {
-                    error.EnvironmentVariableNotFound => null,
-                    else => return err,
-                };
-                defer if (gdk_str) |str| options.allocator.free(str);
-
-                if (qt_str) |str| {
-                    const qt_scale = std.fmt.parseFloat(f32, str) catch 1.0;
-                    log.info("QT_SCALE_FACTOR is {d}, using that for initial content scale", .{qt_scale});
-                    back.initial_scale = qt_scale;
-                    guess_from_dpi = false;
-                } else if (gdk_str) |str| {
-                    const gdk_scale = std.fmt.parseFloat(f32, str) catch 1.0;
-                    log.info("GDK_SCALE is {d}, using that for initial content scale", .{gdk_scale});
-                    back.initial_scale = gdk_scale;
-                    guess_from_dpi = false;
-                }
-            }
-
-            if (guess_from_dpi) {
-                var mdpi: ?f32 = null;
-
-                // for X11, try to grab the output of xrdb -query
-                //*customization: -color
-                //Xft.dpi: 96
-                //Xft.antialias: 1
-                if (mdpi == null and builtin.os.tag == .linux) {
-                    var stdout: std.ArrayListUnmanaged(u8) = .empty;
-                    defer stdout.deinit(options.allocator);
-                    var stderr: std.ArrayListUnmanaged(u8) = .empty;
-                    defer stderr.deinit(options.allocator);
-                    var child = std.process.Child.init(&.{ "xrdb", "-get", "Xft.dpi" }, options.allocator);
-                    child.stdout_behavior = .Pipe;
-                    child.stderr_behavior = .Pipe;
-                    try child.spawn();
-                    var ok = true;
-                    child.collectOutput(options.allocator, &stdout, &stderr, 100) catch {
-                        ok = false;
-                    };
-                    _ = child.wait() catch {};
-                    if (ok) {
-                        const end_digits = std.mem.indexOfNone(u8, stdout.items, &.{ '0', '1', '2', '3', '4', '5', '6', '7', '8', '9' }) orelse stdout.items.len;
-                        const xrdb_dpi = std.fmt.parseInt(u32, stdout.items[0..end_digits], 10) catch null;
-                        if (xrdb_dpi) |dpi| {
-                            mdpi = @floatFromInt(dpi);
-                        }
-
-                        if (mdpi) |dpi| {
-                            log.info("dpi {d} from xrdb -get Xft.dpi", .{dpi});
-                        }
-                    }
-                }
-
-                // This doesn't seem to be helping anybody and sometimes hurts,
-                // so we'll try disabling it outside of windows for now.
-                if (mdpi == null and builtin.os.tag == .windows) {
-                    // see if we can guess correctly based on the dpi from SDL2
-                    const display_num = c.SDL_GetWindowDisplayIndex(window);
-                    if (display_num < 0) return logErr("SDL_GetWindowDisplayIndex in initWindow");
-                    var hdpi: f32 = undefined;
-                    var vdpi: f32 = undefined;
-                    try toErr(c.SDL_GetDisplayDPI(display_num, null, &hdpi, &vdpi), "SDL_GetDisplayDPI in initWindow");
-                    mdpi = @max(hdpi, vdpi);
-                    log.info("dpi {d} from SDL_GetDisplayDPI\n", .{mdpi.?});
-                }
-
-                if (mdpi) |dpi| {
-                    if (builtin.os.tag == .windows) {
-                        // Windows DPIs come in 25% increments, and sometimes SDL2
-                        // reports something slightly off, which feels a bit blurry.
-                        back.initial_scale = dpi / 100.0;
-                        back.initial_scale = @round(back.initial_scale / 0.25) * 0.25;
-                    } else {
-                        // Other platforms get integer scaling until someone
-                        // figures out how to make it better
-                        if (dpi > 200) {
-                            back.initial_scale = 4.0;
-                        } else if (dpi > 100) {
-                            back.initial_scale = 2.0;
-                        }
-                    }
-
-                    log.info("guessing initial backend scale {d} from dpi {d}", .{ back.initial_scale, dpi });
-                }
-            }
-        }
-    }
+    back.initial_scale = c.SDL_GetDisplayContentScale(c.SDL_GetDisplayForWindow(window));
+    if (back.initial_scale == 0) return logErr("SDL_GetDisplayContentScale in initWindow");
+    log.info("SDL3 backend scale {d}", .{back.initial_scale});
 
     if (back.initial_scale != 1.0) {
         _ = c.SDL_SetWindowSize(
@@ -865,6 +756,9 @@ pub fn createPipeline(self: *SDLBackend) !void {
 }
 
 pub fn createSamplers(self: *SDLBackend) !void {
+    const linear_sampler_props = c.SDL_CreateProperties();
+    try toErr(c.SDL_SetStringProperty(linear_sampler_props, c.SDL_PROP_GPU_SAMPLER_CREATE_NAME_STRING, "linear_sampler"), "set sampler name property");
+
     // Create linear sampler
     const linear_sampler_info = c.SDL_GPUSamplerCreateInfo{
         .min_filter = c.SDL_GPU_FILTER_LINEAR,
@@ -874,13 +768,13 @@ pub fn createSamplers(self: *SDLBackend) !void {
         .address_mode_v = c.SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
         .address_mode_w = c.SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
         .mip_lod_bias = 0.0,
-        .max_anisotropy = 1.0,
-        .compare_op = c.SDL_GPU_COMPAREOP_NEVER,
+        .max_anisotropy = 0,
+        .compare_op = c.SDL_GPU_COMPAREOP_INVALID,
         .min_lod = 0.0,
-        .max_lod = 1000.0,
+        .max_lod = 0.0,
         .enable_anisotropy = false,
         .enable_compare = false,
-        .props = 0,
+        .props = linear_sampler_props,
     };
 
     self.linear_sampler = c.SDL_CreateGPUSampler(self.device, &linear_sampler_info) orelse {
@@ -889,6 +783,9 @@ pub fn createSamplers(self: *SDLBackend) !void {
     };
 
     // Create nearest sampler
+    const nearest_sampler_props = c.SDL_CreateProperties();
+    try toErr(c.SDL_SetStringProperty(nearest_sampler_props, c.SDL_PROP_GPU_SAMPLER_CREATE_NAME_STRING, "nearest_sampler"), "set sampler name property");
+
     const nearest_sampler_info = c.SDL_GPUSamplerCreateInfo{
         .min_filter = c.SDL_GPU_FILTER_NEAREST,
         .mag_filter = c.SDL_GPU_FILTER_NEAREST,
@@ -897,13 +794,13 @@ pub fn createSamplers(self: *SDLBackend) !void {
         .address_mode_v = c.SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
         .address_mode_w = c.SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
         .mip_lod_bias = 0.0,
-        .max_anisotropy = 1.0,
+        .max_anisotropy = 0,
         .compare_op = c.SDL_GPU_COMPAREOP_NEVER,
         .min_lod = 0.0,
-        .max_lod = 1000.0,
+        .max_lod = 0,
         .enable_anisotropy = false,
         .enable_compare = false,
-        .props = 0,
+        .props = nearest_sampler_props,
     };
 
     self.nearest_sampler = c.SDL_CreateGPUSampler(self.device, &nearest_sampler_info) orelse {
@@ -956,32 +853,19 @@ pub fn setIconFromFileContent(self: *SDLBackend, file_content: []const u8) !void
 }
 
 pub fn setIconFromABGR8888(self: *SDLBackend, data: [*]const u8, icon_w: c_int, icon_h: c_int) !void {
-    const surface = if (sdl3)
+    const surface =
         c.SDL_CreateSurfaceFrom(
             icon_w,
             icon_h,
             c.SDL_PIXELFORMAT_ABGR8888,
             @ptrCast(@constCast(data)),
             4 * icon_w,
-        ) orelse return logErr("SDL_CreateSurfaceFrom in setIconFromABGR8888")
-    else
-        c.SDL_CreateRGBSurfaceWithFormatFrom(
-            @ptrCast(@constCast(data)),
-            icon_w,
-            icon_h,
-            32,
-            4 * icon_w,
-            c.SDL_PIXELFORMAT_ABGR8888,
-        ) orelse return logErr("SDL_CreateRGBSurfaceWithFormatFrom in setIconFromABGR8888");
+        ) orelse return logErr("SDL_CreateSurfaceFrom in setIconFromABGR8888");
 
-    defer if (sdl3) c.SDL_DestroySurface(surface) else c.SDL_FreeSurface(surface);
+    defer c.SDL_DestroySurface(surface);
 
-    if (sdl3) {
-        // `toErr` logs the error for us
-        toErr(c.SDL_SetWindowIcon(self.window, surface), "SDL_SetWindowIcon in setIconFromABGR8888") catch {};
-    } else {
-        c.SDL_SetWindowIcon(self.window, surface);
-    }
+    // `toErr` logs the error for us
+    toErr(c.SDL_SetWindowIcon(self.window, surface), "SDL_SetWindowIcon in setIconFromABGR8888") catch {};
 }
 
 pub fn accessKitShouldInitialize(self: *SDLBackend) bool {
@@ -989,11 +873,7 @@ pub fn accessKitShouldInitialize(self: *SDLBackend) bool {
 }
 pub fn accessKitInitInBegin(self: *SDLBackend) !void {
     std.debug.assert(self.ak_should_initialized);
-    if (sdl3) {
-        try toErr(c.SDL_ShowWindow(self.window), "SDL_ShowWindow in accessKitInitInBegin");
-    } else {
-        c.SDL_ShowWindow(self.window);
-    }
+    try toErr(c.SDL_ShowWindow(self.window), "SDL_ShowWindow in accessKitInitInBegin");
     self.ak_should_initialized = false;
 }
 
@@ -1009,11 +889,7 @@ pub fn waitEventTimeout(_: *SDLBackend, timeout_micros: u32) !bool {
         // wait with a timeout
         const timeout = @min((timeout_micros + 999) / 1000, std.math.maxInt(c_int));
         var ret: bool = undefined;
-        if (sdl3) {
-            ret = c.SDL_WaitEventTimeout(null, @as(c_int, @intCast(timeout)));
-        } else {
-            ret = c.SDL_WaitEventTimeout(null, @as(c_int, @intCast(timeout))) != 0;
-        }
+        ret = c.SDL_WaitEventTimeout(null, @as(c_int, @intCast(timeout)));
 
         // TODO: this call to SDL_PollEvent can be removed after resolution of
         // https://github.com/libsdl-org/SDL/issues/6539
@@ -1028,48 +904,25 @@ pub fn waitEventTimeout(_: *SDLBackend, timeout_micros: u32) !bool {
 }
 
 pub fn cursorShow(_: *SDLBackend, value: ?bool) !bool {
-    if (sdl3) {
-        const prev = c.SDL_CursorVisible();
-        if (value) |val| {
-            if (val) {
-                if (!c.SDL_ShowCursor()) {
-                    return logErr("SDL_ShowCursor in cursorShow");
-                }
-            } else {
-                if (!c.SDL_HideCursor()) {
-                    return logErr("SDL_HideCursor in cursorShow");
-                }
+    const prev = c.SDL_CursorVisible();
+    if (value) |val| {
+        if (val) {
+            if (!c.SDL_ShowCursor()) {
+                return logErr("SDL_ShowCursor in cursorShow");
+            }
+        } else {
+            if (!c.SDL_HideCursor()) {
+                return logErr("SDL_HideCursor in cursorShow");
             }
         }
-        return prev;
-    } else {
-        const prev = switch (c.SDL_ShowCursor(c.SDL_QUERY)) {
-            c.SDL_ENABLE => true,
-            c.SDL_DISABLE => false,
-            else => return logErr("SDL_ShowCursor QUERY in cursorShow"),
-        };
-        if (value) |val| {
-            if (c.SDL_ShowCursor(if (val) c.SDL_ENABLE else c.SDL_DISABLE) < 0) {
-                return logErr("SDL_ShowCursor set in cursorShow");
-            }
-        }
-        return prev;
     }
+    return prev;
 }
 
 pub fn refresh(_: *SDLBackend) void {
     var ue = std.mem.zeroes(c.SDL_Event);
-    ue.type = if (sdl3) c.SDL_EVENT_USER else c.SDL_USEREVENT;
-    if (sdl3) {
-        toErr(c.SDL_PushEvent(&ue), "SDL_PushEvent in refresh") catch {};
-    } else {
-        // Returns 1 on success, 0 if the event was filtered, or a negative error code on failure
-        const ret = c.SDL_PushEvent(&ue);
-        if (ret == 0) {
-            log.debug("Refresh event was filtered", .{});
-        }
-        toErr(if (ret < 0) ret else SDL_SUCCESS, "SDL_PushEvent in refresh") catch {};
-    }
+    ue.type = c.SDL_EVENT_USER;
+    toErr(c.SDL_PushEvent(&ue), "SDL_PushEvent in refresh") catch {};
 }
 
 pub fn addAllEvents(self: *SDLBackend, win: *dvui.Window) !bool {
@@ -1082,8 +935,8 @@ pub fn addAllEvents(self: *SDLBackend, win: *dvui.Window) !bool {
     while (c.SDL_PollEvent(&event) == poll_got_event) {
         _ = try self.addEvent(win, event);
         switch (event.type) {
-            if (sdl3) c.SDL_EVENT_WINDOW_CLOSE_REQUESTED else c.SDL_WINDOWEVENT_CLOSE,
-            if (sdl3) c.SDL_EVENT_QUIT else c.SDL_QUIT,
+            c.SDL_EVENT_WINDOW_CLOSE_REQUESTED,
+            c.SDL_EVENT_QUIT,
             => return true,
             // TODO: revisit with sdl3
             //c.SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED => {
@@ -1146,52 +999,36 @@ pub fn setCursor(self: *SDLBackend, cursor: dvui.enums.Cursor) !void {
 
 pub fn textInputRect(self: *SDLBackend, rect: ?dvui.Rect.Natural) !void {
     if (rect) |r| {
-        if (sdl3) {
-            // This is the offset from r.x in window coords, supposed to be the
-            // location of the cursor I think so that the IME window can be put
-            // at the cursor location.  We will use 0 for now, might need to
-            // change it (or how we determine rect) if people are using huge
-            // text entries).
-            const cursor = 0;
+        // This is the offset from r.x in window coords, supposed to be the
+        // location of the cursor I think so that the IME window can be put
+        // at the cursor location.  We will use 0 for now, might need to
+        // change it (or how we determine rect) if people are using huge
+        // text entries).
+        const cursor = 0;
 
-            try toErr(c.SDL_SetTextInputArea(
-                self.window,
-                &c.SDL_Rect{
-                    .x = @intFromFloat(r.x),
-                    .y = @intFromFloat(r.y),
-                    .w = @intFromFloat(r.w),
-                    .h = @intFromFloat(r.h),
-                },
-                cursor,
-            ), "SDL_SetTextInputArea in textInputRect");
-        } else c.SDL_SetTextInputRect(&c.SDL_Rect{
-            .x = @intFromFloat(r.x),
-            .y = @intFromFloat(r.y),
-            .w = @intFromFloat(r.w),
-            .h = @intFromFloat(r.h),
-        });
-        if (sdl3) {
-            try toErr(c.SDL_StartTextInput(self.window), "SDL_StartTextInput in textInputRect");
-        } else {
-            c.SDL_StartTextInput();
-        }
+        try toErr(c.SDL_SetTextInputArea(
+            self.window,
+            &c.SDL_Rect{
+                .x = @intFromFloat(r.x),
+                .y = @intFromFloat(r.y),
+                .w = @intFromFloat(r.w),
+                .h = @intFromFloat(r.h),
+            },
+            cursor,
+        ), "SDL_SetTextInputArea in textInputRect");
+        try toErr(c.SDL_StartTextInput(self.window), "SDL_StartTextInput in textInputRect");
     } else {
-        if (sdl3) {
-            try toErr(c.SDL_StopTextInput(self.window), "SDL_StopTextInput in textInputRect");
-        } else {
-            c.SDL_StopTextInput();
-        }
+        try toErr(c.SDL_StopTextInput(self.window), "SDL_StopTextInput in textInputRect");
     }
 }
 
 pub fn deinit(self: *SDLBackend) void {
+    log.debug("{s}:{} {s}({*})", .{ @src().file, @src().line, @src().fn_name, self });
+    _ = c.SDL_HideWindow(self.window);
+
     for (self.cursor_backing) |cursor| {
         if (cursor) |cur| {
-            if (sdl3) {
-                c.SDL_DestroyCursor(cur);
-            } else {
-                c.SDL_FreeCursor(cur);
-            }
+            c.SDL_DestroyCursor(cur);
         }
     }
 
@@ -1206,14 +1043,16 @@ pub fn deinit(self: *SDLBackend) void {
         t.deinit(self.device);
     }
 
-    if (self.we_own_window) {
-        // Release GPU resources
-        c.SDL_ReleaseGPUGraphicsPipeline(self.device, self.pipeline);
+    // Release GPU resources
+    c.SDL_ReleaseGPUGraphicsPipeline(self.device, self.pipeline);
+    c.SDL_ReleaseWindowFromGPUDevice(self.device, self.window);
 
-        c.SDL_DestroyGPUDevice(self.device);
+    if (self.we_own_window) {
         c.SDL_DestroyWindow(self.window);
+        c.SDL_DestroyGPUDevice(self.device);
         c.SDL_Quit();
-    } else if (self.destroyDeviceOnExit) {
+    } else {
+        c.SDL_DestroyWindow(self.window);
         c.SDL_DestroyGPUDevice(self.device);
     }
 
@@ -1226,7 +1065,8 @@ pub fn deinit(self: *SDLBackend) void {
 pub fn renderPresent(self: *SDLBackend) !void {
     if (self.cmd != null) {
         // Submit the command buffer
-        const submitted = c.SDL_SubmitGPUCommandBuffer(self.cmd);
+        const fence = c.SDL_SubmitGPUCommandBufferAndAcquireFence(self.cmd);
+        const submitted = c.SDL_WaitForGPUFences(self.device, true, &fence, 1);
         if (!submitted) {
             log.err("Failed to submit GPU command buffer: {s}", .{c.SDL_GetError()});
             return error.CommandBufferSubmissionFailed;
@@ -1273,16 +1113,11 @@ pub fn openURL(self: *SDLBackend, url: []const u8, _: bool) !void {
 }
 
 pub fn preferredColorScheme(_: *SDLBackend) ?dvui.enums.ColorScheme {
-    if (sdl3) {
-        return switch (c.SDL_GetSystemTheme()) {
-            c.SDL_SYSTEM_THEME_DARK => .dark,
-            c.SDL_SYSTEM_THEME_LIGHT => .light,
-            else => null,
-        };
-    } else if (builtin.target.os.tag == .windows) {
-        return dvui.Backend.Common.windowsGetPreferredColorScheme();
-    }
-    return null;
+    return switch (c.SDL_GetSystemTheme()) {
+        c.SDL_SYSTEM_THEME_DARK => .dark,
+        c.SDL_SYSTEM_THEME_LIGHT => .light,
+        else => null,
+    };
 }
 
 pub fn begin(self: *SDLBackend, arena: std.mem.Allocator) !void {
@@ -1295,9 +1130,7 @@ pub fn begin(self: *SDLBackend, arena: std.mem.Allocator) !void {
         return error.BackendError;
     }
     // Acquire swapchain texture for this frame
-    var swapchain_w: u32 = 0;
-    var swapchain_h: u32 = 0;
-    if (!c.SDL_WaitAndAcquireGPUSwapchainTexture(self.cmd.?, self.window, &self.swapchain_texture, &swapchain_w, &swapchain_h)) {
+    if (!c.SDL_WaitAndAcquireGPUSwapchainTexture(self.cmd.?, self.window, &self.swapchain_texture, &self.swapchain_size[0], &self.swapchain_size[1])) {
         log.err("Failed to acquire swapchain texture: {s}", .{c.SDL_GetError()});
         _ = c.SDL_SubmitGPUCommandBuffer(self.cmd);
         self.cmd = null;
@@ -1360,6 +1193,14 @@ pub fn end(self: *SDLBackend) !void {
             .texture = draw.texture.texture,
             .sampler = draw.texture.sampler,
         };
+
+        const scissor: c.SDL_Rect = draw.scissor orelse .{
+            .x = 0,
+            .y = 0,
+            .w = @intCast(self.swapchain_size[0]),
+            .h = @intCast(self.swapchain_size[1]),
+        };
+        c.SDL_SetGPUScissor(self.current_render_pass, &scissor);
 
         c.SDL_BindGPUFragmentSamplers(self.current_render_pass, 0, &binding, 1);
         c.SDL_DrawGPUIndexedPrimitives(self.current_render_pass, draw.index_count, 1, draw.index_start, 0, @intCast(i));
@@ -1453,6 +1294,9 @@ pub fn allocTransferBufferForTexture(self: *SDLBackend, texture_size: usize) !st
 }
 
 pub fn textureCreate(self: *SDLBackend, pixels: [*]const u8, width: u32, height: u32, interpolation: dvui.enums.TextureInterpolation) !dvui.Texture {
+    const texture_props = c.SDL_CreateProperties();
+    try toErr(c.SDL_SetStringProperty(texture_props, c.SDL_PROP_GPU_TEXTURE_CREATE_NAME_STRING, "textureCreate"), "set texture name property");
+
     // 1. Create GPU texture
     const texture = c.SDL_CreateGPUTexture(
         self.device,
@@ -1465,7 +1309,7 @@ pub fn textureCreate(self: *SDLBackend, pixels: [*]const u8, width: u32, height:
             .layer_count_or_depth = 1,
             .num_levels = 1,
             .sample_count = c.SDL_GPU_SAMPLECOUNT_1,
-            .props = 0,
+            .props = texture_props,
         },
     ) orelse {
         log.err("Failed to create GPU texture: {s}", .{c.SDL_GetError()});
@@ -1600,23 +1444,23 @@ pub fn textureFromTarget(_: *SDLBackend, texture: dvui.TextureTarget) !dvui.Text
 pub fn addEvent(self: *SDLBackend, win: *dvui.Window, event: c.SDL_Event) !bool {
     switch (event.type) {
         if (sdl3) c.SDL_EVENT_KEY_DOWN else c.SDL_KEYDOWN => {
-            const sdl_key: i32 = if (sdl3) @intCast(event.key.key) else event.key.keysym.sym;
+            const sdl_key: i32 = @intCast(event.key.key);
             const code = SDL_keysym_to_dvui(@intCast(sdl_key));
-            const mod = SDL_keymod_to_dvui(if (sdl3) @intCast(event.key.mod) else event.key.keysym.mod);
+            const mod = SDL_keymod_to_dvui(@intCast(event.key.mod));
             if (self.log_events) {
                 log.debug("event KEYDOWN {any} {s} {any} {any}\n", .{ sdl_key, @tagName(code), mod, event.key.repeat });
             }
 
             return try win.addEventKey(.{
                 .code = code,
-                .action = if (if (sdl3) event.key.repeat else event.key.repeat != 0) .repeat else .down,
+                .action = if (event.key.repeat) .repeat else .down,
                 .mod = mod,
             });
         },
         if (sdl3) c.SDL_EVENT_KEY_UP else c.SDL_KEYUP => {
-            const sdl_key: i32 = if (sdl3) @intCast(event.key.key) else event.key.keysym.sym;
+            const sdl_key: i32 = @intCast(event.key.key);
             const code = SDL_keysym_to_dvui(@intCast(sdl_key));
-            const mod = SDL_keymod_to_dvui(if (sdl3) @intCast(event.key.mod) else event.key.keysym.mod);
+            const mod = SDL_keymod_to_dvui(@intCast(event.key.mod));
             if (self.log_events) {
                 log.debug("event KEYUP {any} {s} {any}\n", .{ sdl_key, @tagName(code), mod });
             }
@@ -1826,32 +1670,32 @@ pub fn SDL_keymod_to_dvui(keymod: u16) dvui.enums.Mod {
 
 pub fn SDL_keysym_to_dvui(keysym: i32) dvui.enums.Key {
     return switch (keysym) {
-        if (sdl3) c.SDLK_A else c.SDLK_a => .a,
-        if (sdl3) c.SDLK_B else c.SDLK_b => .b,
-        if (sdl3) c.SDLK_C else c.SDLK_c => .c,
-        if (sdl3) c.SDLK_D else c.SDLK_d => .d,
-        if (sdl3) c.SDLK_E else c.SDLK_e => .e,
-        if (sdl3) c.SDLK_F else c.SDLK_f => .f,
-        if (sdl3) c.SDLK_G else c.SDLK_g => .g,
-        if (sdl3) c.SDLK_H else c.SDLK_h => .h,
-        if (sdl3) c.SDLK_I else c.SDLK_i => .i,
-        if (sdl3) c.SDLK_J else c.SDLK_j => .j,
-        if (sdl3) c.SDLK_K else c.SDLK_k => .k,
-        if (sdl3) c.SDLK_L else c.SDLK_l => .l,
-        if (sdl3) c.SDLK_M else c.SDLK_m => .m,
-        if (sdl3) c.SDLK_N else c.SDLK_n => .n,
-        if (sdl3) c.SDLK_O else c.SDLK_o => .o,
-        if (sdl3) c.SDLK_P else c.SDLK_p => .p,
-        if (sdl3) c.SDLK_Q else c.SDLK_q => .q,
-        if (sdl3) c.SDLK_R else c.SDLK_r => .r,
-        if (sdl3) c.SDLK_S else c.SDLK_s => .s,
-        if (sdl3) c.SDLK_T else c.SDLK_t => .t,
-        if (sdl3) c.SDLK_U else c.SDLK_u => .u,
-        if (sdl3) c.SDLK_V else c.SDLK_v => .v,
-        if (sdl3) c.SDLK_W else c.SDLK_w => .w,
-        if (sdl3) c.SDLK_X else c.SDLK_x => .x,
-        if (sdl3) c.SDLK_Y else c.SDLK_y => .y,
-        if (sdl3) c.SDLK_Z else c.SDLK_z => .z,
+        c.SDLK_A => .a,
+        c.SDLK_B => .b,
+        c.SDLK_C => .c,
+        c.SDLK_D => .d,
+        c.SDLK_E => .e,
+        c.SDLK_F => .f,
+        c.SDLK_G => .g,
+        c.SDLK_H => .h,
+        c.SDLK_I => .i,
+        c.SDLK_J => .j,
+        c.SDLK_K => .k,
+        c.SDLK_L => .l,
+        c.SDLK_M => .m,
+        c.SDLK_N => .n,
+        c.SDLK_O => .o,
+        c.SDLK_P => .p,
+        c.SDLK_Q => .q,
+        c.SDLK_R => .r,
+        c.SDLK_S => .s,
+        c.SDLK_T => .t,
+        c.SDLK_U => .u,
+        c.SDLK_V => .v,
+        c.SDLK_W => .w,
+        c.SDLK_X => .x,
+        c.SDLK_Y => .y,
+        c.SDLK_Z => .z,
 
         c.SDLK_0 => .zero,
         c.SDLK_1 => .one,
@@ -1929,11 +1773,11 @@ pub fn SDL_keysym_to_dvui(keysym: i32) dvui.enums.Key {
         c.SDLK_RIGHTBRACKET => .right_bracket,
         c.SDLK_BACKSLASH => .backslash,
         c.SDLK_SEMICOLON => .semicolon,
-        if (sdl3) c.SDLK_APOSTROPHE else c.SDLK_QUOTE => .apostrophe,
+        c.SDLK_APOSTROPHE => .apostrophe,
         c.SDLK_COMMA => .comma,
         c.SDLK_PERIOD => .period,
         c.SDLK_SLASH => .slash,
-        if (sdl3) c.SDLK_GRAVE else c.SDLK_BACKQUOTE => .grave,
+        c.SDLK_GRAVE => .grave,
 
         else => blk: {
             log.debug("SDL_keysym_to_dvui unknown keysym {d}", .{keysym});
@@ -1943,22 +1787,12 @@ pub fn SDL_keysym_to_dvui(keysym: i32) dvui.enums.Key {
 }
 
 pub fn getSDLVersion() std.SemanticVersion {
-    if (sdl3) {
-        const v: u32 = @bitCast(c.SDL_GetVersion());
-        return .{
-            .major = @divTrunc(v, 1000000),
-            .minor = @mod(@divTrunc(v, 1000), 1000),
-            .patch = @mod(v, 1000),
-        };
-    } else {
-        var v: c.SDL_version = .{};
-        c.SDL_GetVersion(&v);
-        return .{
-            .major = @intCast(v.major),
-            .minor = @intCast(v.minor),
-            .patch = @intCast(v.patch),
-        };
-    }
+    const v: u32 = @bitCast(c.SDL_GetVersion());
+    return .{
+        .major = @divTrunc(v, 1000000),
+        .minor = @mod(@divTrunc(v, 1000), 1000),
+        .patch = @mod(v, 1000),
+    };
 }
 
 fn sdlLogCallback(userdata: ?*anyopaque, category: c_int, priority: c_uint, message: [*c]const u8) callconv(.c) void {
@@ -1975,7 +1809,7 @@ fn sdlLogCallback(userdata: ?*anyopaque, category: c_int, priority: c_uint, mess
         c.SDL_LOG_CATEGORY_TEST => sdlLog(.SDL_TEST, priority, message),
         // These are the set of reserved categories that don't have fixed names between sdl2 and sdl3.
         // It's simpler to deal with them as a group because there is no easy way to remove a switch case at comptime
-        c.SDL_LOG_CATEGORY_TEST + 1...c.SDL_LOG_CATEGORY_CUSTOM - 1 => if (sdl3 and category == c.SDL_LOG_CATEGORY_GPU)
+        c.SDL_LOG_CATEGORY_TEST + 1...c.SDL_LOG_CATEGORY_CUSTOM - 1 => if (category == c.SDL_LOG_CATEGORY_GPU)
             sdlLog(.SDL_GPU, priority, message)
         else
             sdlLog(.SDL_RESERVED, priority, message),
@@ -1993,7 +1827,7 @@ fn sdlLog(comptime category: @Type(.enum_literal), priority: c_uint, message: [*
         c.SDL_LOG_PRIORITY_WARN => logger.warn("{s}", .{message}),
         c.SDL_LOG_PRIORITY_ERROR => logger.err("{s}", .{message}),
         c.SDL_LOG_PRIORITY_CRITICAL => logger.err("CRITICAL: {s}", .{message}),
-        else => if (sdl3 and priority == c.SDL_LOG_PRIORITY_TRACE)
+        else => if (priority == c.SDL_LOG_PRIORITY_TRACE)
             logger.debug("TRACE: {s}", .{message})
         else
             logger.err("UNKNOWN: {s}", .{message}),
@@ -2002,7 +1836,7 @@ fn sdlLog(comptime category: @Type(.enum_literal), priority: c_uint, message: [*
 
 /// This set enables the internal logging of SDL based on the level of std.log (and the SDL_... scopes)
 pub fn enableSDLLogging() void {
-    if (sdl3) c.SDL_SetLogOutputFunction(&sdlLogCallback, null) else c.SDL_LogSetOutputFunction(&sdlLogCallback, null);
+    c.SDL_SetLogOutputFunction(&sdlLogCallback, null);
     // Set default log level
     const default_log_level: c.SDL_LogPriority = if (std.log.logEnabled(.debug, .SDLBackend))
         c.SDL_LOG_PRIORITY_VERBOSE
@@ -2012,7 +1846,7 @@ pub fn enableSDLLogging() void {
         c.SDL_LOG_PRIORITY_WARN
     else
         c.SDL_LOG_PRIORITY_ERROR;
-    if (sdl3) c.SDL_SetLogPriorities(default_log_level) else c.SDL_LogSetAllPriority(default_log_level);
+    c.SDL_SetLogPriorities(default_log_level);
 
     const categories = [_]struct { c_uint, @Type(.enum_literal) }{
         .{ c.SDL_LOG_CATEGORY_APPLICATION, .SDL_APPLICATION },
@@ -2054,7 +1888,7 @@ pub fn main() !u8 {
     }
     enableSDLLogging();
 
-    if (sdl3 and (sdl_options.callbacks orelse true) and (builtin.target.os.tag == .macos or builtin.target.os.tag == .windows)) {
+    if ((sdl_options.callbacks orelse true) and (builtin.target.os.tag == .macos or builtin.target.os.tag == .windows)) {
         // We are using sdl's callbacks to support rendering during OS resizing
 
         // For programs that provide their own entry points instead of relying on SDL's main function
@@ -2088,11 +1922,7 @@ pub fn main() !u8 {
     });
     defer back.deinit();
 
-    if (sdl3) {
-        toErr(c.SDL_EnableScreenSaver(), "SDL_EnableScreenSaver in sdl main") catch {};
-    } else {
-        c.SDL_EnableScreenSaver();
-    }
+    toErr(c.SDL_EnableScreenSaver(), "SDL_EnableScreenSaver in sdl main") catch {};
 
     //// init dvui Window (maps onto a single OS window)
     var win = try dvui.Window.init(@src(), gpa, back.backend(), init_opts.window_init_options);
@@ -2118,11 +1948,6 @@ pub fn main() !u8 {
         // send all SDL events to dvui for processing
         const quit = try back.addAllEvents(&win);
         if (quit) break :main_loop;
-
-        // if dvui widgets might not cover the whole window, then need to clear
-        // the previous frame's render
-        try toErr(c.SDL_SetRenderDrawColor(back.renderer, 0, 0, 0, 255), "SDL_SetRenderDrawColor in sdl main");
-        try toErr(c.SDL_RenderClear(back.renderer), "SDL_RenderClear in sdl main");
 
         const res = try app.frameFn();
 
@@ -2277,11 +2102,6 @@ fn appIterate(_: ?*anyopaque) callconv(.c) c.SDL_AppResult {
         log.err("dvui.Window.begin failed: {any}", .{err});
         return c.SDL_APP_FAILURE;
     };
-
-    // if dvui widgets might not cover the whole window, then need to clear
-    // the previous frame's render
-    toErr(c.SDL_SetRenderDrawColor(appState.back.renderer, 0, 0, 0, 255), "SDL_SetRenderDrawColor in sdl main") catch return c.SDL_APP_FAILURE;
-    toErr(c.SDL_RenderClear(appState.back.renderer), "SDL_RenderClear in sdl main") catch return c.SDL_APP_FAILURE;
 
     const app = dvui.App.get() orelse unreachable;
     const res = app.frameFn() catch |err| {
