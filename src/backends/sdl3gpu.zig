@@ -59,13 +59,14 @@ const RectDraw = struct {
     index_start: u32,
     index_count: u32,
     texture: *BackendTexture,
+    scissor: ?c.SDL_Rect,
 };
 
 const ClipRect = extern struct {
-    x: f32 = 0.0,
-    y: f32 = 0.0,
-    w: f32 = 10000.0,
-    h: f32 = 10000.0,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
 
     pub fn fromDvui(rect: c.SDL_Rect, s: anytype) @This() {
         _ = s;
@@ -252,7 +253,6 @@ fn UploadBuffer(comptime T: type) type {
 const FrameUploads = struct {
     vertex: UploadBuffer(Vertex),
     index: UploadBuffer(u16),
-    clip: UploadBuffer(ClipRect),
 
     // Draw calls tracking
     draws: std.ArrayList(RectDraw) = .{},
@@ -265,7 +265,6 @@ const FrameUploads = struct {
         return .{
             .vertex = try UploadBuffer(Vertex).init(device, 1000, c.SDL_GPU_BUFFERUSAGE_VERTEX),
             .index = try UploadBuffer(u16).init(device, 2000, c.SDL_GPU_BUFFERUSAGE_INDEX),
-            .clip = try UploadBuffer(ClipRect).init(device, 100, c.SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ),
             .allocator = allocator,
         };
     }
@@ -275,11 +274,9 @@ const FrameUploads = struct {
         self.draws.deinit(self.allocator);
         self.vertex.deinit();
         self.index.deinit();
-        self.clip.deinit();
     }
 
     fn reset(self: *FrameUploads) void {
-        self.clip.reset();
         self.index.reset();
         self.vertex.reset();
 
@@ -291,22 +288,15 @@ const FrameUploads = struct {
 
         self.vertex.addUploads(copy_pass);
         self.index.addUploads(copy_pass);
-        self.clip.addUploads(copy_pass);
     }
 
-    fn push(self: *FrameUploads, back: *SDLBackend, backendTexture: ?*BackendTexture, vtx: []const dvui.Vertex, idx: []const u16, maybe_clipr: ?ClipRect) !void {
-        // Record draw call
-        try self.draws.append(self.allocator, .{
-            .index_start = self.index.len,
-            .index_count = @intCast(idx.len),
-            .texture = backendTexture orelse back.white_texture,
-        });
+    fn push(self: *FrameUploads, back: *SDLBackend, backendTexture: ?*BackendTexture, vtx: []const dvui.Vertex, idx: []const u16, maybe_clipr: ?c.SDL_Rect) !void {
+        try self.draws.ensureUnusedCapacity(self.allocator, 1);
 
         const vertex_start: u16 = @intCast(self.vertex.len);
 
         try self.vertex.ensureCapacityPushCount(vtx.len);
         try self.index.ensureCapacityPushCount(idx.len);
-        try self.clip.ensureCapacityPushCount(1);
 
         const size = back.pixelSize();
         for (vtx) |v| {
@@ -317,7 +307,12 @@ const FrameUploads = struct {
             self.index.pushAssumeCap(id + vertex_start);
         }
 
-        self.clip.pushAssumeCap(if (maybe_clipr) |clip| clip else .{});
+        self.draws.appendAssumeCapacity(.{
+            .index_start = self.index.len,
+            .index_count = @intCast(idx.len),
+            .texture = backendTexture orelse back.white_texture,
+            .scissor = maybe_clipr,
+        });
     }
 };
 
@@ -369,6 +364,7 @@ destroyDeviceOnExit: bool = false,
 // Pipeline and rendering resources
 pipeline: *c.SDL_GPUGraphicsPipeline = undefined,
 cmd: ?*c.SDL_GPUCommandBuffer = null,
+swapchain_size: [2]u32 = undefined,
 swapchain_texture: ?*c.SDL_GPUTexture = null,
 current_render_pass: ?*c.SDL_GPURenderPass = null,
 
@@ -798,13 +794,13 @@ pub fn loadShaders(
         0,
     );
 
-    // Fragment shader: 1 sampler, 0 storage textures, 1 storage buffers, 0 uniform buffers
+    // Fragment shader: 1 sampler, 0 storage textures, 0 storage buffers, 0 uniform buffers
     const fragment_shader = try self.loadShader(
         fragment_data,
         c.SDL_GPU_SHADERSTAGE_FRAGMENT,
         1,
         0,
-        1,
+        0,
         0,
     );
 
@@ -1356,7 +1352,8 @@ pub fn end(self: *SDLBackend) !void {
     c.SDL_BindGPUGraphicsPipeline(self.current_render_pass, self.pipeline);
     c.SDL_BindGPUVertexBuffers(self.current_render_pass, 0, &vertexBuffer, 1);
     c.SDL_BindGPUIndexBuffer(self.current_render_pass, &indexBuffer, c.SDL_GPU_INDEXELEMENTSIZE_16BIT);
-    c.SDL_BindGPUFragmentStorageBuffers(self.current_render_pass, 0, &self.frame_uploads.clip.buffer, 1);
+
+    // const viewport = c.sdl_get
 
     for (self.frame_uploads.draws.items, 0..) |draw, i| {
         var binding = c.SDL_GPUTextureSamplerBinding{
@@ -1404,11 +1401,11 @@ pub fn contentScale(self: *SDLBackend) f32 {
 }
 
 pub fn drawClippedTriangles(self: *SDLBackend, texture: ?dvui.Texture, vtx: []const dvui.Vertex, idx: []const u16, maybe_clipr: ?dvui.Rect.Physical) !void {
-    const clip = if (maybe_clipr) |clipr| ClipRect{
-        .x = clipr.x,
-        .y = clipr.y,
-        .w = clipr.w,
-        .h = clipr.h,
+    const clip = if (maybe_clipr) |clipr| c.SDL_Rect{
+        .x = @intFromFloat(clipr.x),
+        .y = @intFromFloat(clipr.y),
+        .w = @intFromFloat(clipr.w),
+        .h = @intFromFloat(clipr.h),
     } else null;
 
     var backendTexture: ?*BackendTexture = null;
