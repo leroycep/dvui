@@ -290,6 +290,7 @@ const FrameUploads = struct {
         }
 
         for (idx) |id| {
+            std.debug.assert(id < vtx.len);
             self.index.pushAssumeCap(id + vertex_start);
         }
 
@@ -324,7 +325,6 @@ window: *c.SDL_Window,
 device: *c.SDL_GPUDevice,
 
 first: bool = true,
-destroyDeviceOnExit: bool = false,
 
 // Pipeline and rendering resources
 pipeline: *c.SDL_GPUGraphicsPipeline = undefined,
@@ -340,10 +340,6 @@ white_texture: *BackendTexture = undefined,
 linear_sampler: *c.SDL_GPUSampler = undefined,
 nearest_sampler: *c.SDL_GPUSampler = undefined,
 
-// list of linearly allocated buffers for transfers
-texture_transfers: std.ArrayList(TexTransferBuf) = .{},
-texture_transfer_index: usize = 0,
-
 // Rect uploads for batching geometry
 frame_uploads: FrameUploads = undefined,
 
@@ -352,7 +348,6 @@ shaderformat: c.SDL_GPUShaderFormat = 0,
 shader_entrypoint: []const u8 = "main",
 
 ak_should_initialized: bool = dvui.accesskit_enabled,
-we_own_window: bool = false,
 touch_mouse_events: bool = false,
 log_events: bool = false,
 initial_scale: f32 = 1.0,
@@ -363,13 +358,6 @@ cursor_backing: [@typeInfo(dvui.enums.Cursor).@"enum".fields.len]?*c.SDL_Cursor 
 cursor_backing_tried: [@typeInfo(dvui.enums.Cursor).@"enum".fields.len]bool = [_]bool{false} ** @typeInfo(dvui.enums.Cursor).@"enum".fields.len,
 gpa: std.mem.Allocator,
 arena: std.mem.Allocator,
-
-pub fn resetTextureTransfers(self: *@This()) void {
-    for (self.texture_transfers.items) |*transfer| {
-        transfer.reset();
-    }
-    self.texture_transfer_index = 0;
-}
 
 const max_texture_size = 2048 * 2048 * 4;
 pub const TexTransferBuf = struct {
@@ -473,7 +461,6 @@ pub fn initWindow(options: InitOptions) !SDLBackend {
 
     var back = init(window, device, options.allocator);
     back.ak_should_initialized = show_window_in_begin;
-    back.we_own_window = true;
 
     // TODO: May want to factor this out into shared code with the sdl3 backend
 
@@ -531,15 +518,6 @@ pub fn init(window: *c.SDL_Window, device: *c.SDL_GPUDevice, allocator: std.mem.
         log.err("Failed to create samplers: {any}", .{err});
         @panic("Sampler creation failed");
     };
-    back.texture_transfers.append(allocator, TexTransferBuf.init(device)) catch @panic("unable to allocate");
-    // back.createTransferBuffer() catch |err| {
-    //     log.err("Failed to create transfer buffer: {any}", .{err});
-    //     @panic("Transfer buffer creation failed");
-    // };
-    // back.createWhiteTexture() catch |err| {
-    //     log.err("Failed to create white texture: {any}", .{err});
-    //     @panic("White texture creation failed");
-    // };
     back.frame_uploads = FrameUploads.init(device, allocator) catch |err| {
         log.err("Failed to create rect uploads: {any}", .{err});
         @panic("FrameUploads creation failed");
@@ -971,7 +949,13 @@ pub fn textInputRect(self: *SDLBackend, rect: ?dvui.Rect.Natural) !void {
 
 pub fn deinit(self: *SDLBackend) void {
     log.debug("{s}:{} {s}({*})", .{ @src().file, @src().line, @src().fn_name, self });
-    _ = c.SDL_HideWindow(self.window);
+    log.debug("{s}:{} self = {}", .{ @src().file, @src().line, self });
+
+    if (self.cmd) |cmd| {
+        toErr(c.SDL_CancelGPUCommandBuffer(cmd), "cancel gpu command buffer") catch |err| log.warn("{s}:{} {}", .{ @src().file, @src().line, err });
+        self.cmd = null;
+        self.swapchain_texture = null;
+    }
 
     for (self.cursor_backing) |cursor| {
         if (cursor) |cur| {
@@ -982,26 +966,20 @@ pub fn deinit(self: *SDLBackend) void {
     // Clean up rect uploads (always needed)
     self.frame_uploads.deinit(self.device);
 
-    c.SDL_ReleaseGPUTexture(self.device, self.white_texture.texture);
+    if (!self.first) {
+        self.textureDestroy(.{ .ptr = self.white_texture, .width = undefined, .height = undefined });
+    }
+
     c.SDL_ReleaseGPUSampler(self.device, self.linear_sampler);
     c.SDL_ReleaseGPUSampler(self.device, self.nearest_sampler);
-
-    for (self.texture_transfers.items) |*t| {
-        t.deinit(self.device);
-    }
 
     // Release GPU resources
     c.SDL_ReleaseGPUGraphicsPipeline(self.device, self.pipeline);
     c.SDL_ReleaseWindowFromGPUDevice(self.device, self.window);
 
-    if (self.we_own_window) {
-        c.SDL_DestroyWindow(self.window);
-        c.SDL_DestroyGPUDevice(self.device);
-        c.SDL_Quit();
-    } else {
-        c.SDL_DestroyWindow(self.window);
-        c.SDL_DestroyGPUDevice(self.device);
-    }
+    c.SDL_DestroyWindow(self.window);
+    c.SDL_DestroyGPUDevice(self.device);
+    c.SDL_Quit();
 
     log.info("sdl3gpu backend deinitialized", .{});
     self.* = undefined;
@@ -1011,6 +989,7 @@ pub fn renderPresent(self: *SDLBackend) !void {
     if (self.cmd != null) {
         // Submit the command buffer
         const fence = c.SDL_SubmitGPUCommandBufferAndAcquireFence(self.cmd);
+        defer c.SDL_ReleaseGPUFence(self.device, fence);
         const submitted = c.SDL_WaitForGPUFences(self.device, true, &fence, 1);
         if (!submitted) {
             log.err("Failed to submit GPU command buffer: {s}", .{c.SDL_GetError()});
@@ -1085,7 +1064,6 @@ pub fn begin(self: *SDLBackend, arena: std.mem.Allocator) dvui.Backend.GenericEr
 
     // Reset rect uploads for this frame
     self.frame_uploads.reset() catch return error.BackendError;
-    self.resetTextureTransfers();
 
     if (self.first) {
         self.first = false;
@@ -1204,39 +1182,9 @@ pub fn drawClippedTriangles(self: *SDLBackend, texture: ?dvui.Texture, vtx: []co
     };
 }
 
-pub fn advanceTextureTransfer(self: *@This()) !void {
-    self.texture_transfer_index += 1;
-
-    if (self.texture_transfer_index >= self.texture_transfers.items.len) {
-        try self.texture_transfers.append(self.gpa, TexTransferBuf.init(self.device));
-    }
-}
-
-pub fn allocTransferBufferForTexture(self: *SDLBackend, texture_size: usize) !struct { mapped: []u8, transfer: *TexTransferBuf, start_offset: usize } {
-    if (texture_size > max_texture_size) {
-        @panic("Try increasing max_texture_size");
-    }
-
-    const spaceLeft = max_texture_size - self.texture_transfers.items[self.texture_transfer_index].fba.end_index;
-
-    if (spaceLeft < texture_size) {
-        try self.advanceTextureTransfer();
-    }
-
-    const transfer = &self.texture_transfers.items[self.texture_transfer_index];
-
-    const offset = transfer.fba.end_index;
-
-    const s = try transfer.fba.allocator().alloc(u8, texture_size);
-
-    return .{
-        .mapped = s,
-        .transfer = transfer,
-        .start_offset = offset,
-    };
-}
-
 pub fn textureCreate(self: *SDLBackend, pixels: [*]const u8, width: u32, height: u32, interpolation: dvui.enums.TextureInterpolation) !dvui.Texture {
+    if (width == 0 or height == 0) return error.NotImplemented;
+
     const texture_props = c.SDL_CreateProperties();
     try toErr(c.SDL_SetStringProperty(texture_props, c.SDL_PROP_GPU_TEXTURE_CREATE_NAME_STRING, "textureCreate"), "set texture name property");
 
@@ -1267,12 +1215,18 @@ pub fn textureCreate(self: *SDLBackend, pixels: [*]const u8, width: u32, height:
         return error.TextureCreate;
     }
 
-    const transfer_info = try self.allocTransferBufferForTexture(pixel_data_size);
+    const transfer_buffer = c.SDL_CreateGPUTransferBuffer(self.device, &.{
+        .usage = c.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
+        .size = pixel_data_size,
+        .props = 0,
+    }) orelse return error.OutOfMemory;
+    defer c.SDL_ReleaseGPUTransferBuffer(self.device, transfer_buffer);
 
-    @memcpy(
-        transfer_info.mapped.ptr,
-        pixels[0..pixel_data_size],
-    );
+    {
+        const mapped: [*]u8 = @ptrCast(c.SDL_MapGPUTransferBuffer(self.device, transfer_buffer, false) orelse return error.OutOfMemory);
+        defer c.SDL_UnmapGPUTransferBuffer(self.device, transfer_buffer);
+        @memcpy(mapped, pixels[0..pixel_data_size]);
+    }
 
     // 4. Upload to GPU
     const cmd_buffer = self.cmd;
@@ -1285,8 +1239,8 @@ pub fn textureCreate(self: *SDLBackend, pixels: [*]const u8, width: u32, height:
     c.SDL_UploadToGPUTexture(
         copy_pass,
         &c.SDL_GPUTextureTransferInfo{
-            .transfer_buffer = transfer_info.transfer.transfer,
-            .offset = @intCast(transfer_info.start_offset),
+            .transfer_buffer = transfer_buffer,
+            .offset = 0,
             .pixels_per_row = width,
             .rows_per_layer = height,
         },
@@ -1376,6 +1330,7 @@ pub fn textureDestroy(self: *SDLBackend, texture: dvui.Texture) void {
         @intFromPtr(backendTexture.texture),
     });
     c.SDL_ReleaseGPUTexture(self.device, backendTexture.texture);
+    self.gpa.destroy(backendTexture);
     // Note: backendTexture itself is allocated from textures_arena and will be freed when arena is reset/deinit
     // Samplers are shared and will be released in deinit()
 }
