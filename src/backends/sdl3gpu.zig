@@ -6,21 +6,13 @@ const dvui = @import("dvui");
 
 const sdl_options = @import("sdl_options");
 pub const sdl3 = sdl_options.version.major == 3;
-pub const c = blk: {
-    if (sdl3) {
-        break :blk @cImport({
-            @cDefine("SDL_DISABLE_OLD_NAMES", {});
-            @cInclude("SDL3/SDL.h");
+pub const c = @cImport({
+    @cDefine("SDL_DISABLE_OLD_NAMES", {});
+    @cInclude("SDL3/SDL.h");
 
-            @cDefine("SDL_MAIN_HANDLED", {});
-            @cInclude("SDL3/SDL_main.h");
-        });
-    }
-    break :blk @cImport({
-        @cInclude("SDL2/SDL_syswm.h");
-        @cInclude("SDL2/SDL.h");
-    });
-};
+    @cDefine("SDL_MAIN_HANDLED", {});
+    @cInclude("SDL3/SDL_main.h");
+});
 
 /// Only available in sdl2
 extern "SDL_config" fn MACOS_enable_scroll_momentum() callconv(.c) void;
@@ -88,10 +80,11 @@ fn UploadBuffer(comptime T: type) type {
         device: *c.SDL_GPUDevice,
         usage: c.SDL_GPUBufferUsageFlags,
         transfer: *c.SDL_GPUTransferBuffer,
+        transfer_props: c.SDL_PropertiesID,
         buffer: *c.SDL_GPUBuffer,
-        mapped: ?[*]T = null,
+        buffer_props: c.SDL_PropertiesID,
+        mapped: ?[]T = null,
         cap: u32,
-        len: u32 = 0,
 
         pub const element_size = @sizeOf(T);
 
@@ -99,6 +92,7 @@ fn UploadBuffer(comptime T: type) type {
             const buffer_size = capacity * element_size;
 
             const transfer_buffer_props = c.SDL_CreateProperties();
+            errdefer c.SDL_DestroyProperties(transfer_buffer_props);
             try toErr(c.SDL_SetStringProperty(transfer_buffer_props, c.SDL_PROP_GPU_TRANSFERBUFFER_CREATE_NAME_STRING, @typeName(@This()) ++ ".transfer"), "set transfer buffer name property");
 
             // Create vertex transfer buffer
@@ -113,6 +107,7 @@ fn UploadBuffer(comptime T: type) type {
             errdefer c.SDL_ReleaseGPUTransferBuffer(device, transfer);
 
             const buffer_props = c.SDL_CreateProperties();
+            errdefer c.SDL_DestroyProperties(buffer_props);
             try toErr(c.SDL_SetStringProperty(buffer_props, c.SDL_PROP_GPU_BUFFER_CREATE_NAME_STRING, @typeName(@This()) ++ ".buffer"), "set buffer name property");
 
             // Create vertex GPU buffer
@@ -129,23 +124,27 @@ fn UploadBuffer(comptime T: type) type {
             return .{
                 .device = device,
                 .buffer = buffer,
+                .buffer_props = buffer_props,
                 .usage = usage,
                 .transfer = transfer,
+                .transfer_props = transfer_buffer_props,
                 .mapped = null,
                 .cap = capacity,
             };
         }
 
-        pub fn reset(self: *@This()) void {
-            self.mapped = @ptrCast(@alignCast(c.SDL_MapGPUTransferBuffer(self.device, self.transfer, false)));
-            self.len = 0;
+        pub fn reset(self: *@This()) !void {
+            std.debug.assert(self.mapped == null);
+            const new_mapped_bytes = c.SDL_MapGPUTransferBuffer(self.device, self.transfer, false) orelse return error.BufferMapFailed;
+            const new_mapped_ptr: [*]T = @ptrCast(@alignCast(new_mapped_bytes));
+            self.mapped = new_mapped_ptr[0..0];
         }
 
         pub fn ensureUnusedCapacity(self: *@This(), push_count: usize) !void {
-            if (self.len + push_count >= self.cap) {
+            if (self.mapped.?.len + push_count >= self.cap) {
                 var new_size = self.cap;
 
-                while (new_size < self.len + push_count) {
+                while (new_size < self.mapped.?.len + push_count) {
                     new_size *= 2;
                 }
 
@@ -154,16 +153,14 @@ fn UploadBuffer(comptime T: type) type {
         }
 
         pub fn pushAssumeCap(self: *@This(), new: T) void {
-            std.debug.assert(self.len + 1 < self.cap);
             // TODO: do more measurements on wildly the element counts resize in dvui.
-            self.mapped.?[self.len] = new;
-            self.len += 1;
+            std.debug.assert(self.mapped.?.len < self.cap);
+            self.mapped.?.len += 1;
+            self.mapped.?[self.mapped.?.len - 1] = new;
         }
 
         pub fn addUploads(self: *@This(), copy_pass: *c.SDL_GPUCopyPass) void {
-            c.SDL_UnmapGPUTransferBuffer(self.device, self.transfer);
-            self.mapped = null;
-            if (self.len > 0) {
+            if (self.mapped.?.len > 0) {
                 c.SDL_UploadToGPUBuffer(
                     copy_pass,
                     &c.SDL_GPUTransferBufferLocation{
@@ -173,28 +170,27 @@ fn UploadBuffer(comptime T: type) type {
                     &c.SDL_GPUBufferRegion{
                         .buffer = self.buffer,
                         .offset = 0,
-                        .size = @intCast(self.len * element_size),
+                        .size = @intCast(self.mapped.?.len * element_size),
                     },
                     true,
                 );
             }
+            c.SDL_UnmapGPUTransferBuffer(self.device, self.transfer);
+            self.mapped = null;
         }
 
         pub fn deinit(self: *@This()) void {
             c.SDL_UnmapGPUTransferBuffer(self.device, self.transfer);
             c.SDL_ReleaseGPUTransferBuffer(self.device, self.transfer);
             c.SDL_ReleaseGPUBuffer(self.device, self.buffer);
+            c.SDL_DestroyProperties(self.transfer_props);
+            c.SDL_DestroyProperties(self.buffer_props);
+            self.* = undefined;
         }
 
         pub fn resize(self: *@This(), new_cap: u32) !void {
             log.debug("{s}:{} {*}.{s}({})", .{ @src().file, @src().line, self, @src().fn_name, new_cap });
             const new_size = new_cap * element_size;
-
-            c.SDL_UnmapGPUTransferBuffer(self.device, self.transfer);
-            self.mapped = null;
-
-            const transfer_props = c.SDL_CreateProperties();
-            toErr(c.SDL_SetStringProperty(transfer_props, c.SDL_PROP_GPU_TRANSFERBUFFER_CREATE_NAME_STRING, @typeName(@This()) ++ ".transfer"), "set transfer buffer name property") catch unreachable;
 
             const device = self.device;
             const transfer = c.SDL_CreateGPUTransferBuffer(
@@ -202,13 +198,10 @@ fn UploadBuffer(comptime T: type) type {
                 &c.SDL_GPUTransferBufferCreateInfo{
                     .usage = c.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
                     .size = new_size,
-                    .props = transfer_props,
+                    .props = self.transfer_props,
                 },
             ) orelse return error.BufferCreationFailed;
             errdefer c.SDL_ReleaseGPUTransferBuffer(device, transfer);
-
-            const buffer_props = c.SDL_CreateProperties();
-            try toErr(c.SDL_SetStringProperty(buffer_props, c.SDL_PROP_GPU_BUFFER_CREATE_NAME_STRING, @typeName(@This()) ++ ".buffer"), "set buffer name property");
 
             // Create vertex GPU buffer
             const buffer = c.SDL_CreateGPUBuffer(
@@ -216,51 +209,24 @@ fn UploadBuffer(comptime T: type) type {
                 &c.SDL_GPUBufferCreateInfo{
                     .usage = self.usage,
                     .size = new_size,
-                    .props = buffer_props,
+                    .props = self.buffer_props,
                 },
             ) orelse return error.BufferCreationFailed;
             errdefer c.SDL_ReleaseGPUBuffer(device, buffer);
 
-            // gpu copy pass, from old gpu buffer to new buffer
+            const new_mapped_bytes = c.SDL_MapGPUTransferBuffer(device, transfer, false) orelse return error.BufferMapFailed;
+            const new_mapped_ptr: [*]T = @ptrCast(@alignCast(new_mapped_bytes));
+            const new_mapped = new_mapped_ptr[0..self.mapped.?.len];
+            @memcpy(new_mapped, self.mapped.?);
 
-            const cmd_buffer = c.SDL_AcquireGPUCommandBuffer(self.device) orelse {
-                log.err("Failed to acquire command buffer for resize: {s}", .{c.SDL_GetError()});
-                return error.ResizeFailed;
-            };
-
-            const copy_pass = c.SDL_BeginGPUCopyPass(cmd_buffer) orelse {
-                log.err("Failed to begin copyPass for resize: {s}", .{c.SDL_GetError()});
-                return error.ResizeFailed;
-            };
-
-            c.SDL_CopyGPUBufferToBuffer(
-                copy_pass,
-                &c.SDL_GPUBufferLocation{
-                    .buffer = self.buffer,
-                    .offset = 0,
-                },
-                &c.SDL_GPUBufferLocation{
-                    .buffer = buffer,
-                    .offset = 0,
-                },
-                self.len * element_size,
-                false,
-            );
-
-            c.SDL_EndGPUCopyPass(copy_pass);
-
-            if (!c.SDL_SubmitGPUCommandBuffer(cmd_buffer)) {
-                log.err("Failed to submit command buffer for resize: {s}", .{c.SDL_GetError()});
-                return error.TextureCreate;
-            }
-
+            c.SDL_UnmapGPUTransferBuffer(self.device, self.transfer);
             c.SDL_ReleaseGPUBuffer(self.device, self.buffer);
             c.SDL_ReleaseGPUTransferBuffer(self.device, self.transfer);
 
             self.buffer = buffer;
             self.transfer = transfer;
             self.cap = new_cap;
-            self.mapped = @ptrCast(@alignCast(c.SDL_MapGPUTransferBuffer(device, transfer, false)));
+            self.mapped = new_mapped;
         }
     };
 }
@@ -292,9 +258,9 @@ const FrameUploads = struct {
         self.index.deinit();
     }
 
-    fn reset(self: *FrameUploads) void {
-        self.index.reset();
-        self.vertex.reset();
+    fn reset(self: *FrameUploads) !void {
+        try self.index.reset();
+        try self.vertex.reset();
 
         self.draws.clearRetainingCapacity();
     }
@@ -311,7 +277,7 @@ const FrameUploads = struct {
         try self.index.ensureUnusedCapacity(idx.len);
         try self.draws.ensureUnusedCapacity(self.allocator, 1);
 
-        const vertex_start: u16 = @intCast(self.vertex.len);
+        const vertex_start: u16 = @intCast(self.vertex.mapped.?.len);
 
         const size = back.pixelSize();
         for (vtx) |v| {
@@ -323,7 +289,7 @@ const FrameUploads = struct {
         }
 
         self.draws.appendAssumeCapacity(.{
-            .index_start = self.index.len,
+            .index_start = @intCast(self.index.mapped.?.len),
             .index_count = @intCast(idx.len),
             .texture = backendTexture orelse back.white_texture,
             .scissor = maybe_clipr,
@@ -353,6 +319,9 @@ const Vertex = extern struct {
         std.debug.assert(v.uv[0] <= 1.0);
         std.debug.assert(v.uv[1] >= 0.0);
         std.debug.assert(v.uv[1] <= 1.0);
+        if (!std.math.isFinite(v.uv[0]) or !std.math.isFinite(v.uv[1])) {
+            std.debug.panic("v = {}", .{v});
+        }
         return @This(){
             .position = .{
                 .x = v.pos.x / s.w * 2 - 1.0,
@@ -1120,7 +1089,7 @@ pub fn preferredColorScheme(_: *SDLBackend) ?dvui.enums.ColorScheme {
     };
 }
 
-pub fn begin(self: *SDLBackend, arena: std.mem.Allocator) !void {
+pub fn begin(self: *SDLBackend, arena: std.mem.Allocator) dvui.Backend.GenericError!void {
     self.arena = arena;
 
     // Acquire command buffer for this frame
@@ -1139,7 +1108,7 @@ pub fn begin(self: *SDLBackend, arena: std.mem.Allocator) !void {
     }
 
     // Reset rect uploads for this frame
-    self.frame_uploads.reset();
+    self.frame_uploads.reset() catch return error.BackendError;
     self.resetTextureTransfers();
 
     if (self.first) {
