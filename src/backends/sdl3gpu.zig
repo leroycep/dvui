@@ -54,27 +54,6 @@ const RectDraw = struct {
     scissor: ?c.SDL_Rect,
 };
 
-const ClipRect = extern struct {
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-
-    pub fn fromDvui(rect: c.SDL_Rect, s: anytype) @This() {
-        _ = s;
-        return .{
-            .x = @as(f32, @floatFromInt(rect.x)),
-            .y = @as(f32, @floatFromInt(rect.y)),
-            .w = @as(f32, @floatFromInt(rect.w)),
-            .h = @as(f32, @floatFromInt(rect.h)),
-            // .x = @as(f32, @floatFromInt(rect.x)) / s.w * 2 - 1.0,
-            // .y = -(@as(f32, @floatFromInt(rect.y)) / s.h * 2 - 1.0),
-            // .w = @as(f32, @floatFromInt(rect.w)) / s.w * 2,
-            // .h = @as(f32, @floatFromInt(rect.h)) / s.h * 2,
-        };
-    }
-};
-
 fn UploadBuffer(comptime T: type) type {
     return struct {
         device: *c.SDL_GPUDevice,
@@ -281,7 +260,33 @@ const FrameUploads = struct {
 
         const size = back.pixelSize();
         for (vtx) |v| {
-            self.vertex.pushAssumeCap(Vertex.fromDvui(v, size));
+            std.debug.assert(v.uv[0] >= 0.0);
+            std.debug.assert(v.uv[0] <= 1.0);
+            std.debug.assert(v.uv[1] >= 0.0);
+            std.debug.assert(v.uv[1] <= 1.0);
+
+            if (!std.math.isFinite(v.uv[0]) or !std.math.isFinite(v.uv[1])) {
+                std.debug.panic("v = {}", .{v});
+            }
+            const vertex = Vertex{
+                .position = .{
+                    .x = (2 * v.pos.x / size.w) - 1.0,
+                    .y = -(2 * v.pos.y / size.h - 1.0),
+                    .z = 0.0,
+                    .w = 1.0,
+                },
+                .color = .{
+                    .x = @as(f32, @floatFromInt(v.col.r)) / 255.0,
+                    .y = @as(f32, @floatFromInt(v.col.g)) / 255.0,
+                    .z = @as(f32, @floatFromInt(v.col.b)) / 255.0,
+                    .w = @as(f32, @floatFromInt(v.col.a)) / 255.0,
+                },
+                .texcoord = .{
+                    .x = v.uv[0],
+                    .y = v.uv[1],
+                },
+            };
+            self.vertex.pushAssumeCap(vertex);
         }
 
         for (idx) |id| {
@@ -313,34 +318,6 @@ const Vertex = extern struct {
     position: Vector4f,
     color: Vector4f,
     texcoord: Vector2f,
-
-    pub fn fromDvui(v: dvui.Vertex, s: anytype) @This() {
-        std.debug.assert(v.uv[0] >= 0.0);
-        std.debug.assert(v.uv[0] <= 1.0);
-        std.debug.assert(v.uv[1] >= 0.0);
-        std.debug.assert(v.uv[1] <= 1.0);
-        if (!std.math.isFinite(v.uv[0]) or !std.math.isFinite(v.uv[1])) {
-            std.debug.panic("v = {}", .{v});
-        }
-        return @This(){
-            .position = .{
-                .x = v.pos.x / s.w * 2 - 1.0,
-                .y = -(v.pos.y / s.h * 2 - 1.0),
-                .z = 0.0,
-                .w = 1.0,
-            },
-            .color = .{
-                .x = @as(f32, @floatFromInt(v.col.r)) / 255.0,
-                .y = @as(f32, @floatFromInt(v.col.g)) / 255.0,
-                .z = @as(f32, @floatFromInt(v.col.b)) / 255.0,
-                .w = @as(f32, @floatFromInt(v.col.a)) / 255.0,
-            },
-            .texcoord = .{
-                .x = v.uv[0],
-                .y = v.uv[1],
-            },
-        };
-    }
 };
 
 window: *c.SDL_Window,
@@ -384,8 +361,8 @@ last_window_size: dvui.Size.Natural = .{ .w = 800, .h = 600 },
 cursor_last: dvui.enums.Cursor = .arrow,
 cursor_backing: [@typeInfo(dvui.enums.Cursor).@"enum".fields.len]?*c.SDL_Cursor = [_]?*c.SDL_Cursor{null} ** @typeInfo(dvui.enums.Cursor).@"enum".fields.len,
 cursor_backing_tried: [@typeInfo(dvui.enums.Cursor).@"enum".fields.len]bool = [_]bool{false} ** @typeInfo(dvui.enums.Cursor).@"enum".fields.len,
-arena: std.mem.Allocator = undefined,
-textures_arena: std.heap.ArenaAllocator = undefined,
+gpa: std.mem.Allocator,
+arena: std.mem.Allocator,
 
 pub fn resetTextureTransfers(self: *@This()) void {
     for (self.texture_transfers.items) |*transfer| {
@@ -542,7 +519,8 @@ pub fn init(window: *c.SDL_Window, device: *c.SDL_GPUDevice, allocator: std.mem.
         .window = window,
         .device = device,
         .pipeline = undefined,
-        .textures_arena = std.heap.ArenaAllocator.init(allocator),
+        .gpa = allocator,
+        .arena = undefined,
     };
     back.detectShaderFormat();
     back.createPipeline() catch |err| {
@@ -553,7 +531,7 @@ pub fn init(window: *c.SDL_Window, device: *c.SDL_GPUDevice, allocator: std.mem.
         log.err("Failed to create samplers: {any}", .{err});
         @panic("Sampler creation failed");
     };
-    back.texture_transfers.append(back.textures_arena.allocator(), TexTransferBuf.init(device)) catch @panic("unable to allocate");
+    back.texture_transfers.append(allocator, TexTransferBuf.init(device)) catch @panic("unable to allocate");
     // back.createTransferBuffer() catch |err| {
     //     log.err("Failed to create transfer buffer: {any}", .{err});
     //     @panic("Transfer buffer creation failed");
@@ -1025,8 +1003,6 @@ pub fn deinit(self: *SDLBackend) void {
         c.SDL_DestroyGPUDevice(self.device);
     }
 
-    // Clean up textures arena (always needed)
-    self.textures_arena.deinit();
     log.info("sdl3gpu backend deinitialized", .{});
     self.* = undefined;
 }
@@ -1155,8 +1131,6 @@ pub fn end(self: *SDLBackend) !void {
     c.SDL_BindGPUVertexBuffers(self.current_render_pass, 0, &vertexBuffer, 1);
     c.SDL_BindGPUIndexBuffer(self.current_render_pass, &indexBuffer, c.SDL_GPU_INDEXELEMENTSIZE_16BIT);
 
-    // const viewport = c.sdl_get
-
     for (self.frame_uploads.draws.items, 0..) |draw, i| {
         var binding = c.SDL_GPUTextureSamplerBinding{
             .texture = draw.texture.texture,
@@ -1234,7 +1208,7 @@ pub fn advanceTextureTransfer(self: *@This()) !void {
     self.texture_transfer_index += 1;
 
     if (self.texture_transfer_index >= self.texture_transfers.items.len) {
-        try self.texture_transfers.append(self.textures_arena.allocator(), TexTransferBuf.init(self.device));
+        try self.texture_transfers.append(self.gpa, TexTransferBuf.init(self.device));
     }
 }
 
@@ -1332,8 +1306,8 @@ pub fn textureCreate(self: *SDLBackend, pixels: [*]const u8, width: u32, height:
 
     c.SDL_EndGPUCopyPass(copy_pass);
 
-    // 5. Allocate BackendTexture from arena and set sampler
-    const backendTexture = try self.textures_arena.allocator().create(BackendTexture);
+    // 5. Allocate BackendTexture set sampler
+    const backendTexture = try self.gpa.create(BackendTexture);
 
     backendTexture.* = .{
         .texture = texture,
@@ -1391,7 +1365,7 @@ pub fn textureReadTarget(self: *SDLBackend, texture: dvui.TextureTarget, pixels_
     //                 return dvui.Backend.TextureError.TextureRead;
     //         }
     //         @memcpy(pixels_out[0 .. texture.width * texture.height * 4], @as(?[*]u8, @ptrCast(surface.*.pixels)).?[0 .. texture.width * texture.height * 4]);
-    return;
+    return error.TextureRead;
 }
 
 pub fn textureDestroy(self: *SDLBackend, texture: dvui.Texture) void {
